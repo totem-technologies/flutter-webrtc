@@ -1660,9 +1660,12 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     for (Entry<String, PeerConnectionObserver> entry : mPeerConnectionObservers.entrySet()) {
       PeerConnectionObserver pco = entry.getValue();
       MediaStreamTrack track = pco.getRemoteTrack(trackId);
-      if (track == null) {
-        track = pco.getTransceiversTrack(trackId);
+      if (track != null) {
+        return track;
       }
+    }
+    for (PeerConnectionObserver pco : mPeerConnectionObservers.values()) {
+      MediaStreamTrack track = pco.getTransceiversTrack(trackId);
       if (track != null) {
         return track;
       }
@@ -1762,12 +1765,19 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         PeerConnectionObserver pco = entry.getValue();
         mediaStreamTrack = pco.getRemoteTrack(trackId);
 
-        if (mediaStreamTrack == null) {
-          mediaStreamTrack = pco.getTransceiversTrack(trackId);
-        }
-
         if (mediaStreamTrack != null) {
           break;
+        }
+      }
+      if (mediaStreamTrack == null) {
+        for (Entry<String, PeerConnectionObserver> entry : mPeerConnectionObservers.entrySet()) {
+          if (peerConnectionId != null && !entry.getKey().equals(peerConnectionId)) {
+            continue;
+          }
+          mediaStreamTrack = entry.getValue().getTransceiversTrack(trackId);
+          if (mediaStreamTrack != null) {
+            break;
+          }
         }
       }
     } else {
@@ -1897,15 +1907,26 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
   }
 
   public void mediaStreamTrackSetEnabled(final String id, final boolean enabled, String peerConnectionId) {
-    MediaStreamTrack track = getTrackForId(id, peerConnectionId);
-
-    if (track == null) {
-      Log.d(TAG, "mediaStreamTrackSetEnabled() track is null");
-      return;
-    } else if (track.enabled() == enabled) {
-      return;
+    try {
+      MediaStreamTrack track = getTrackForId(id, peerConnectionId);
+      if (track == null) {
+        Log.d(TAG, "mediaStreamTrackSetEnabled() track is null");
+        return;
+      }
+      if (track.enabled() != enabled && !track.setEnabled(enabled)) {
+        throw new IllegalStateException("Failed to change track enabled state: " + id);
+      }
+    } catch (IllegalStateException e) {
+      PeerConnectionObserver pco = peerConnectionId == null ? null : mPeerConnectionObservers.get(peerConnectionId);
+      synchronized (localTracks) {
+        if (!localTracks.containsKey(id) && peerConnectionId != null && !peerConnectionId.isEmpty()
+            && (pco == null || pco.isClosed())) {
+          Log.d(TAG, "mediaStreamTrackSetEnabled() peer connection has closed", e);
+          return;
+        }
+      }
+      throw e;
     }
-    track.setEnabled(enabled);
   }
 
   public void mediaStreamTrackSetVolume(final String id, final double volume, String peerConnectionId) {
