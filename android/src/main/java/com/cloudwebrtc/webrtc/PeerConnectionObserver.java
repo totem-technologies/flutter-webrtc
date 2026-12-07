@@ -65,7 +65,10 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   // that exact object.
   private final Map<String, MediaStreamTrack> remoteTracksByReceiver =
       new ConcurrentHashMap<>();
-  final Map<String, RtpTransceiver> transceivers = new HashMap<>();
+  final Map<String, RtpTransceiver> transceivers = new ConcurrentHashMap<>();
+  private final Map<String, String> transceiverSenders = new ConcurrentHashMap<>();
+  private final Map<String, RtpTransceiver> receivingTransceivers = new ConcurrentHashMap<>();
+  private volatile boolean closed;
   private final StateProvider stateProvider;
   private final EventChannel eventChannel;
   private EventChannel.EventSink eventSink;
@@ -109,10 +112,14 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   }
 
   void close() {
+    closed = true;
     peerConnection.close();
     remoteStreams.clear();
     remoteTracks.clear();
     remoteTracksByReceiver.clear();
+    receivingTransceivers.clear();
+    transceivers.clear();
+    transceiverSenders.clear();
     // The data channels stay registered until dispose() so that their event
     // channel handlers can be released there. Closing the peer connection
     // already closes them.
@@ -220,8 +227,33 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     }
   }
 
+  private void putTransceiver(String id, RtpTransceiver transceiver) {
+    transceiverSenders.put(id, transceiver.getSender().id());
+    transceivers.put(id, transceiver);
+  }
+
   RtpTransceiver getRtpTransceiverById(String id) {
+    if (closed) {
+      return null;
+    }
     RtpTransceiver transceiver = transceivers.get(id);
+    if (transceiver != null) {
+      try {
+        transceiver.getMid();
+      } catch (IllegalStateException e) {
+        transceivers.remove(id, transceiver);
+        transceiver = null;
+        String senderId = transceiverSenders.get(id);
+        for (RtpTransceiver candidate : peerConnection.getTransceivers()) {
+          if (candidate.getSender().id().equals(senderId)) {
+            putTransceiver(id, candidate);
+            return candidate;
+          }
+        }
+        transceiverSenders.remove(id);
+        return null;
+      }
+    }
     if (null == transceiver) {
       List<RtpTransceiver> transceivers = peerConnection.getTransceivers();
       for (RtpTransceiver t : transceivers) {
@@ -514,10 +546,32 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onTrack(RtpTransceiver transceiver) {
+    try {
+      RtpReceiver receiver = transceiver.getReceiver();
+      if (!closed && receiver != null) {
+        String receiverId = receiver.id();
+        receivingTransceivers.put(receiverId, transceiver);
+        if (closed) {
+          receivingTransceivers.remove(receiverId, transceiver);
+        }
+      }
+    } catch (RuntimeException e) {
+      Log.e(TAG, "onTrack failed", e);
+    }
   }
 
   @Override
   public void onAddTrack(RtpReceiver receiver, MediaStream[] mediaStreams) {
+    try {
+      if (!closed) {
+        handleAddTrack(receiver, mediaStreams);
+      }
+    } catch (RuntimeException e) {
+      Log.e(TAG, "onAddTrack failed", e);
+    }
+  }
+
+  private void handleAddTrack(RtpReceiver receiver, MediaStream[] mediaStreams) {
     Log.d(TAG, "onAddTrack");
     // for plan-b
     for (MediaStream stream : mediaStreams) {
@@ -570,21 +624,28 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
       MediaStreamTrack receiverTrack = receiver.track();
       if (receiverTrack != null) {
         String streamId = mediaStreams.length > 0 ? mediaStreams[0].getId() : "";
-        remoteTracks.put(receiverTrack.id(), receiverTrack);
-        remoteTracksByReceiver.put(receiver.id(), receiverTrack);
+        String trackId = receiverTrack.id();
+        String receiverId = receiver.id();
+        remoteTracks.put(trackId, receiverTrack);
+        remoteTracksByReceiver.put(receiverId, receiverTrack);
+        if (closed) {
+          remoteTracks.remove(trackId, receiverTrack);
+          remoteTracksByReceiver.remove(receiverId, receiverTrack);
+          return;
+        }
         stateProvider.onRemoteTrackAdded(id, streamId, receiverTrack);
       }
 
-      List<RtpTransceiver> transceivers = peerConnection.getTransceivers();
-      for (RtpTransceiver transceiver : transceivers) {
-        if (transceiver.getReceiver() != null && receiver.id().equals(transceiver.getReceiver().id())) {
-          String transceiverId = transceiver.getMid();
-          if (null == transceiverId) {
-            transceiverId = stateProvider.getNextStreamUUID();
-            this.transceivers.put(transceiverId,transceiver);
-          }
-          params.putMap("transceiver", transceiverToMap(transceiverId, transceiver));
+      RtpTransceiver transceiver = receivingTransceivers.remove(receiver.id());
+      if (transceiver != null) {
+        String transceiverId = transceiver.getMid();
+        if (null == transceiverId) {
+          transceiverId = stateProvider.getNextStreamUUID();
+          putTransceiver(transceiverId, transceiver);
         }
+        params.putMap("transceiver", transceiverToMap(transceiverId, transceiver));
+      } else {
+        Log.w(TAG, "onAddTrack: no callback transceiver for receiver " + receiver.id());
       }
     }
     sendEvent(params);
@@ -592,6 +653,15 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
   @Override
   public void onRemoveTrack(RtpReceiver rtpReceiver) {
+    try {
+      receivingTransceivers.remove(rtpReceiver.id());
+      handleRemoveTrack(rtpReceiver);
+    } catch (RuntimeException e) {
+      Log.e(TAG, "onRemoveTrack failed", e);
+    }
+  }
+
+  private void handleRemoveTrack(RtpReceiver rtpReceiver) {
     Log.d(TAG, "onRemoveTrack");
 
     MediaStreamTrack track = rtpReceiver.track();
@@ -1096,7 +1166,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     if (null == transceiverId) {
       transceiverId = stateProvider.getNextStreamUUID();
     }
-    transceivers.put(transceiverId, transceiver);
+    putTransceiver(transceiverId, transceiver);
     result.success(transceiverToMap(transceiverId, transceiver));
   }
 
@@ -1111,7 +1181,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     if (null == transceiverId) {
       transceiverId = stateProvider.getNextStreamUUID();
     }
-    transceivers.put(transceiverId, transceiver);
+    putTransceiver(transceiverId, transceiver);
     result.success(transceiverToMap(transceiverId, transceiver));
   }
 
@@ -1262,7 +1332,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
       String transceiverId = transceiver.getMid();
       if (null == transceiverId) {
         transceiverId = stateProvider.getNextStreamUUID();
-        this.transceivers.put(transceiverId,transceiver);
+        putTransceiver(transceiverId, transceiver);
       }
       transceiversParams.pushMap(new ConstraintsMap(transceiverToMap(transceiverId, transceiver)));
     }
@@ -1271,27 +1341,41 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     result.success(params.toMap());
   }
 
+  boolean isClosed() {
+    return closed;
+  }
+
   protected MediaStreamTrack getTransceiversTrack(String trackId) {
-    if (this.configuration.sdpSemantics != PeerConnection.SdpSemantics.UNIFIED_PLAN) {
+    if (closed || this.configuration.sdpSemantics != PeerConnection.SdpSemantics.UNIFIED_PLAN) {
       return null;
     }
-    MediaStreamTrack track = null;
-    List<RtpTransceiver> transceivers = peerConnection.getTransceivers();
-    for (RtpTransceiver transceiver : transceivers) {
-      RtpReceiver receiver = transceiver.getReceiver();
-      if (receiver != null) {
-        MediaStreamTrack receiverTrack = receiver.track();
-        if (receiverTrack != null && receiverTrack.id().equals(trackId)) {
-          track = receiverTrack;
-          break;
+    try {
+      List<RtpTransceiver> transceivers = peerConnection.getTransceivers();
+      for (RtpTransceiver transceiver : transceivers) {
+        RtpReceiver receiver = transceiver.getReceiver();
+        if (receiver != null) {
+          MediaStreamTrack receiverTrack = receiver.track();
+          if (receiverTrack != null && receiverTrack.id().equals(trackId)) {
+            return receiverTrack;
+          }
         }
       }
+    } catch (IllegalStateException e) {
+      if (!closed) {
+        throw e;
+      }
+      Log.d(TAG, "Track lookup raced with peer connection close", e);
     }
-    return track;
+    return null;
   }
 
   MediaStreamTrack getRemoteTrack(String trackId) {
-    return remoteTracks.get(trackId);
+    MediaStreamTrack track = remoteTracks.get(trackId);
+    if (track != null && track.isDisposed()) {
+      remoteTracks.remove(trackId, track);
+      return null;
+    }
+    return track;
   }
 
   public String getNextDataChannelUUID() {
