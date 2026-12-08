@@ -703,8 +703,13 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         String trackId = call.argument("trackId");
         Boolean enabled = call.argument("enabled");
         String peerConnectionId = call.argument("peerConnectionId");
-        mediaStreamTrackSetEnabled(trackId, enabled, peerConnectionId);
-        result.success(null);
+        try {
+          mediaStreamTrackSetEnabled(trackId, enabled, peerConnectionId);
+          result.success(null);
+        } catch (TrackEnableException e) {
+          Log.w(TAG, "mediaStreamTrackSetEnabled() failed for " + trackId, e);
+          result.error("mediaStreamTrackSetEnabled", e.getMessage(), null);
+        }
         break;
       }
       case "mediaStreamAddTrack": {
@@ -1906,27 +1911,44 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
     }
   }
 
-  public void mediaStreamTrackSetEnabled(final String id, final boolean enabled, String peerConnectionId) {
+  interface TrackLookup {
+    MediaStreamTrack get();
+  }
+
+  static final class TrackEnableException extends RuntimeException {
+    TrackEnableException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  // The SDK uses these messages when enumeration or track access hits a disposed wrapper.
+  private static boolean isDisposedWrapper(IllegalStateException e) {
+    String message = e.getMessage();
+    return "MediaStreamTrack has been disposed.".equals(message)
+        || "RtpSender has been disposed.".equals(message)
+        || "RtpReceiver has been disposed.".equals(message)
+        || "RtpTransceiver has been disposed.".equals(message);
+  }
+
+  static void setTrackEnabled(TrackLookup lookup, boolean enabled) {
     try {
-      MediaStreamTrack track = getTrackForId(id, peerConnectionId);
+      MediaStreamTrack track = lookup.get();
       if (track == null) {
-        Log.d(TAG, "mediaStreamTrackSetEnabled() track is null");
-        return;
+        throw new TrackEnableException("Track not found", null);
       }
       if (track.enabled() != enabled && !track.setEnabled(enabled)) {
-        throw new IllegalStateException("Failed to change track enabled state: " + id);
+        throw new TrackEnableException("Failed to change track enabled state", null);
       }
     } catch (IllegalStateException e) {
-      PeerConnectionObserver pco = peerConnectionId == null ? null : mPeerConnectionObservers.get(peerConnectionId);
-      synchronized (localTracks) {
-        if (!localTracks.containsKey(id) && peerConnectionId != null && !peerConnectionId.isEmpty()
-            && (pco == null || pco.isClosed())) {
-          Log.d(TAG, "mediaStreamTrackSetEnabled() peer connection has closed", e);
-          return;
-        }
+      if (!isDisposedWrapper(e)) {
+        throw e;
       }
-      throw e;
+      throw new TrackEnableException(e.getMessage(), e);
     }
+  }
+
+  public void mediaStreamTrackSetEnabled(final String id, final boolean enabled, String peerConnectionId) {
+    setTrackEnabled(() -> getTrackForId(id, peerConnectionId), enabled);
   }
 
   public void mediaStreamTrackSetVolume(final String id, final double volume, String peerConnectionId) {

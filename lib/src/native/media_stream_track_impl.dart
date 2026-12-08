@@ -36,6 +36,8 @@ class MediaStreamTrackNative extends MediaStreamTrack {
       'trackId': _trackId,
       'enabled': enabled,
       'peerConnectionId': _peerConnectionId
+    }).catchError((e) {
+      print('Got exception for MediaStreamTrack::enabled: $e');
     });
     _enabled = enabled;
 
